@@ -1,0 +1,399 @@
+# =====================================================================
+#  Smart Parking Occupancy Prediction - complete MLOps project in ONE file
+# =====================================================================
+#  HOW TO RUN (you only need Docker Desktop):
+#      1. Save this file as  docker-compose.yml  in an empty folder
+#      2. Open a terminal in that folder and run:   docker compose up --build
+#      3. Open in your browser:
+#           http://localhost:8000   web page to predict occupancy
+#           http://localhost:8000/docs   API documentation
+#           http://localhost:5000   MLflow (experiments and results)
+#           http://localhost:9090   Prometheus (raw metrics)
+#           http://localhost:3000   Grafana (dashboard "Parking predictor")
+#      4. Stop everything:   docker compose down
+#
+#  WHAT HAPPENS, IN ORDER:
+#      mlflow -> trainer -> api  (and prometheus + grafana watch the api)
+#      The trainer creates sample data (60 days) if ./data/parking.csv is missing,
+#      trains a model, compares it with a simple baseline and logs the run in MLflow.
+#      The api loads the saved model and serves it as a web page and a REST API.
+#      To use your own data, put  data/parking.csv  (columns: timestamp, occupancy,
+#      rain, event) next to this file and run again.
+# =====================================================================
+
+name: parking-mlops
+
+# One Docker image is shared by mlflow, trainer and api (Python + the libraries).
+x-app: &app
+  image: parking-app
+  build:
+    context: .
+    dockerfile_inline: |
+      FROM python:3.12-slim
+      WORKDIR /code
+      RUN pip install --no-cache-dir fastapi==0.168.0 uvicorn==0.56.0 pandas==3.0.6 \
+          scikit-learn==1.9.1 mlflow==3.18.1 joblib==1.6.0 prometheus-client==0.26.0
+
+services:
+
+  # 1) MLFLOW - remembers every training run (settings, results, model file)
+  mlflow:
+    <<: *app
+    command: >
+      mlflow server --host 0.0.0.0 --port 5000
+      --allowed-hosts mlflow:5000,localhost:5000,127.0.0.1:5000
+      --backend-store-uri sqlite:////mlflow/mlflow.db
+      --default-artifact-root mlflow-artifacts:/ --serve-artifacts
+      --artifacts-destination /mlflow/artifacts
+    ports: ["5001:5000"]
+    volumes: ["mlflow_data:/mlflow"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:5000/health')"]
+      interval: 5s
+      retries: 20
+
+  # 2) TRAINER - makes data if needed, trains, logs to MLflow, saves the model, then stops
+  trainer:
+    <<: *app
+    command: python app.py train
+    environment:
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+    volumes: ["./data:/code/data", "model_store:/code/model"]
+    configs: [{source: app_py, target: /code/app.py}]
+    depends_on:
+      mlflow: {condition: service_healthy}
+
+  # 3) API - serves the web page (port 8000) and the predictions (/predict)
+  api:
+    <<: *app
+    command: python app.py serve
+    ports: ["8000:8000"]
+    volumes: ["model_store:/code/model"]
+    configs: [{source: app_py, target: /code/app.py}]
+    depends_on:
+      trainer: {condition: service_completed_successfully}
+
+  # 4) PROMETHEUS - asks the API for its numbers every 15 seconds
+  prometheus:
+    image: prom/prometheus:v2.54.1
+    ports: ["9090:9090"]
+    configs: [{source: prometheus_yml, target: /etc/prometheus/prometheus.yml}]
+    depends_on: [api]
+
+  # 5) GRAFANA - draws the numbers (dashboard is created automatically, no login needed)
+  grafana:
+    image: grafana/grafana:11.2.0
+    ports: ["3000:3000"]
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+    configs:
+      - {source: grafana_datasource, target: /etc/grafana/provisioning/datasources/ds.yml}
+      - {source: grafana_provider, target: /etc/grafana/provisioning/dashboards/provider.yml}
+      - {source: grafana_dashboard, target: /var/lib/grafana/dashboards/parking.json}
+    depends_on: [prometheus]
+
+volumes:
+  mlflow_data:     # MLflow database and files
+  model_store:     # the trained model shared between trainer and api
+
+# Files that Docker creates inside the containers (so this one file is enough)
+configs:
+
+  # The whole Python application (data, training, API, web page)
+  app_py:
+    content: |
+      """
+      Smart Parking Occupancy Prediction - the whole MLOps project in ONE Python file.
+
+        python app.py train   -> create data (if missing), train, log to MLflow, save the model
+        python app.py serve   -> start the prediction API and the web page
+
+      Everything below is split into 4 simple parts: data, training, API, web page.
+      """
+      import os
+      import sys
+      import time
+
+      import joblib
+      import numpy as np
+      import pandas as pd
+
+      DATA = os.getenv("DATA_PATH", "data/parking.csv")
+      MODEL = os.getenv("MODEL_PATH", "model/model.joblib")
+      FEATURES = ["hour", "weekday", "rain", "event", "occupancy_now"]
+
+
+      # ---------------------------------------------------------------- 1) DATA
+      def make_data(path):
+          """No real data yet? Create 60 days of realistic fake data (one row per 15 minutes).
+          Replace data/parking.csv with your own file (same columns) to use real data."""
+          rng = np.random.default_rng(42)
+          t = pd.date_range("2026-09-01", periods=60 * 96, freq="15min")
+          hour = (t.hour + t.minute / 60).to_numpy()
+          weekday = np.asarray(t.weekday < 5)
+          busy_hours = np.exp(-(((hour - 11.5) / 3.2) ** 2))      # peak around 11:30
+          rain = np.repeat(rng.random(60) < 0.25, 96)             # 25% of days are rainy
+          event = np.repeat(rng.random(60) < 0.10, 96)            # 10% of days have an event
+          occupancy = np.where(weekday, 80, 30) * busy_hours + 8 + rain * 6 + event * 15
+          occupancy = (occupancy + rng.normal(0, 3, len(t))).clip(0, 100)
+          df = pd.DataFrame({"timestamp": t, "occupancy": occupancy.round(1),
+                             "rain": rain.astype(int), "event": event.astype(int)})
+          os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+          df.to_csv(path, index=False)
+
+
+      # ---------------------------------------------------------------- 2) TRAINING
+      def train():
+          import mlflow
+          from sklearn.ensemble import GradientBoostingRegressor
+          from sklearn.metrics import mean_absolute_error
+
+          if not os.path.exists(DATA):
+              make_data(DATA)
+          df = pd.read_csv(DATA, parse_dates=["timestamp"])
+
+          # Features = what we know NOW. Target = occupancy 30 minutes later (2 rows ahead).
+          df["hour"] = df["timestamp"].dt.hour + df["timestamp"].dt.minute / 60
+          df["weekday"] = df["timestamp"].dt.weekday
+          df["occupancy_now"] = df["occupancy"]
+          df["target"] = df["occupancy"].shift(-2)
+          df = df.dropna()
+
+          # Time-based split: learn from the past, test on the most recent 20%.
+          cut = int(len(df) * 0.8)
+          train_set, test_set = df.iloc[:cut], df.iloc[cut:]
+
+          # Baseline = "nothing changes in 30 minutes". Our model must beat this.
+          baseline_mae = mean_absolute_error(test_set["target"], test_set["occupancy_now"])
+
+          # MLflow remembers every experiment (parameters, results, the model file).
+          if os.getenv("MLFLOW_TRACKING_URI"):
+              mlflow.set_tracking_uri(os.environ["MLFLOW_TRACKING_URI"])
+          mlflow.set_experiment("parking-occupancy")
+          with mlflow.start_run():
+              params = {"n_estimators": 150, "max_depth": 3, "random_state": 0}
+              model = GradientBoostingRegressor(**params)
+              model.fit(train_set[FEATURES], train_set["target"])
+              mae = mean_absolute_error(test_set["target"], model.predict(test_set[FEATURES]))
+              mlflow.log_params(params)
+              mlflow.log_metric("mae", mae)
+              mlflow.log_metric("baseline_mae", baseline_mae)
+              candidate = os.path.join(os.path.dirname(MODEL) or ".", "candidate", os.path.basename(MODEL))
+              os.makedirs(os.path.dirname(candidate), exist_ok=True)   # keep the model with the run
+              joblib.dump(model, candidate)
+              mlflow.log_artifact(candidate)
+              print("Baseline MAE: %.2f | Model MAE: %.2f" % (baseline_mae, mae))
+
+          if mae >= baseline_mae:                      # quality gate
+              sys.exit("Model is not better than the baseline - not deployed.")
+          os.replace(candidate, MODEL)                 # only a good model reaches the API
+          print("Model saved to", MODEL)
+
+
+      # ---------------------------------------------------------------- 3) API + 4) WEB PAGE
+      PAGE = """<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
+      <meta name="viewport" content="width=device-width, initial-scale=1">
+      <title>Smart Parking Predictor</title>
+      <style>
+      :root{--bg:#F4F1EA;--card:#fff;--text:#0F172A;--mut:#64748B;--acc:#B45309;--bar:#E2E8F0}
+      @media (prefers-color-scheme:dark){:root{--bg:#0F172A;--card:#1E293B;--text:#F4F1EA;--mut:#94A3B8;--acc:#F5B83D;--bar:#334155}}
+      body{margin:0;background:var(--bg);color:var(--text);font-family:system-ui,sans-serif;display:flex;justify-content:center;padding:24px 16px}
+      main{width:100%;max-width:480px}h1{font-size:1.6rem;margin:0 0 4px}
+      .sub{color:var(--mut);margin:0 0 24px}.card{background:var(--card);border-radius:16px;padding:24px;margin-bottom:16px}
+      label{display:block;font-size:.85rem;color:var(--mut);margin:16px 0 6px}label:first-child{margin-top:0}
+      input[type=date],input[type=time]{width:100%;font:inherit;color:var(--text);background:var(--bg);border:1px solid var(--bar);border-radius:10px;padding:12px;box-sizing:border-box}
+      input[type=range]{width:100%}.two{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+      .check{display:flex;align-items:center;gap:10px;color:var(--text);font-size:1rem}
+      .pct{font-size:4rem;font-weight:700;color:var(--acc);line-height:1}
+      .bar{height:14px;background:var(--bar);border-radius:7px;margin:16px 0 12px;overflow:hidden}
+      .fill{height:100%;width:0;background:var(--acc);transition:width .4s}.note{font-size:.8rem;color:var(--mut)}
+      </style></head><body><main>
+      <h1>Smart Parking Predictor</h1><p class="sub">How full will the lot be in 30 minutes?</p>
+      <div class="card">
+      <div class="two"><div><label for="date">Date</label><input type="date" id="date"></div>
+      <div><label for="time">Time now</label><input type="time" id="time" value="09:30"></div></div>
+      <label for="occ">Occupancy right now: <b id="occv">50</b>%</label>
+      <input type="range" id="occ" min="0" max="100" value="50">
+      <label class="check"><input type="checkbox" id="rain"> Raining</label>
+      <label class="check"><input type="checkbox" id="event"> Event nearby</label>
+      </div>
+      <div class="card"><div class="pct" id="pct">--</div><div class="bar"><div class="fill" id="fill"></div></div><div id="status"></div></div>
+      <p class="note">Live prediction from the trained model (POST /predict). API docs: <a href="/docs">/docs</a></p>
+      </main><script>
+      var g = function(id){ return document.getElementById(id); };
+      function predict(){
+        var d = new Date(g("date").value + "T" + (g("time").value || "09:00"));
+        g("occv").textContent = g("occ").value;
+        fetch("/predict", {method: "POST", headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({hour: d.getHours() + d.getMinutes() / 60, weekday: (d.getDay() + 6) % 7,
+            rain: g("rain").checked ? 1 : 0, event: g("event").checked ? 1 : 0, occupancy_now: Number(g("occ").value)})})
+        .then(function(r){ return r.json(); })
+        .then(function(j){
+          var p = Math.round(j.predicted_occupancy);
+          g("pct").textContent = p + "%"; g("fill").style.width = p + "%";
+          g("status").textContent = p < 50 ? "Plenty of spaces" : p < 80 ? "Filling up" : "Almost full";
+        });
+      }
+      g("date").value = new Date().toISOString().slice(0, 10);
+      ["date","time","occ","rain","event"].forEach(function(i){ g(i).addEventListener("input", predict); });
+      predict();
+      </script></body></html>"""
+
+
+      def serve():
+          import uvicorn
+          from fastapi import FastAPI
+          from fastapi.responses import HTMLResponse, Response
+          from prometheus_client import CONTENT_TYPE_LATEST, Counter, Gauge, Histogram, generate_latest
+          from pydantic import BaseModel
+
+          model = joblib.load(MODEL)
+          app = FastAPI(title="Smart Parking Predictor")
+
+          # Metrics that Prometheus collects and Grafana draws
+          PREDICTIONS = Counter("predictions_total", "Number of predictions made")
+          LATENCY = Histogram("prediction_seconds", "Seconds spent per prediction")
+          LAST = Gauge("last_prediction_occupancy", "Most recent predicted occupancy (%)")
+
+          class Request(BaseModel):
+              hour: float            # 0-23.99
+              weekday: int           # 0 = Monday ... 6 = Sunday
+              rain: int = 0          # 1 = raining
+              event: int = 0         # 1 = event nearby
+              occupancy_now: float   # % full right now
+
+          @app.get("/", response_class=HTMLResponse)
+          def home():
+              return PAGE
+
+          @app.get("/health")
+          def health():
+              return {"status": "ok"}
+
+          @app.post("/predict")
+          def predict(r: Request):
+              start = time.time()
+              x = pd.DataFrame([r.model_dump()])[FEATURES]
+              value = float(np.clip(model.predict(x)[0], 0, 100))
+              LATENCY.observe(time.time() - start)
+              PREDICTIONS.inc()
+              LAST.set(value)
+              return {"predicted_occupancy": round(value, 1)}
+
+          @app.get("/metrics")
+          def metrics():
+              return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
+
+          uvicorn.run(app, host="0.0.0.0", port=int(os.getenv("PORT", "8000")))
+
+
+      if __name__ == "__main__":
+          command = sys.argv[1] if len(sys.argv) > 1 else "serve"
+          {"train": train, "serve": serve}[command]()
+
+  prometheus_yml:
+    content: |
+      global:
+        scrape_interval: 15s
+      scrape_configs:
+        - job_name: parking-api
+          static_configs:
+            - targets: ["api:8000"]
+
+  grafana_datasource:
+    content: |
+      apiVersion: 1
+      datasources:
+        - name: Prometheus
+          uid: prom
+          type: prometheus
+          url: http://prometheus:9090
+          isDefault: true
+
+  grafana_provider:
+    content: |
+      apiVersion: 1
+      providers:
+        - name: parking
+          type: file
+          options:
+            path: /var/lib/grafana/dashboards
+
+  grafana_dashboard:
+    content: |
+      {
+        "title": "Parking predictor",
+        "uid": "parking",
+        "schemaVersion": 39,
+        "refresh": "10s",
+        "time": {
+          "from": "now-30m",
+          "to": "now"
+        },
+        "panels": [
+          {
+            "id": 1,
+            "type": "timeseries",
+            "title": "Predictions per minute",
+            "gridPos": {
+              "x": 0,
+              "y": 0,
+              "w": 12,
+              "h": 8
+            },
+            "datasource": {
+              "type": "prometheus",
+              "uid": "prom"
+            },
+            "targets": [
+              {
+                "expr": "rate(predictions_total[1m]) * 60",
+                "refId": "A"
+              }
+            ]
+          },
+          {
+            "id": 2,
+            "type": "stat",
+            "title": "Last predicted occupancy (%)",
+            "gridPos": {
+              "x": 12,
+              "y": 0,
+              "w": 6,
+              "h": 8
+            },
+            "datasource": {
+              "type": "prometheus",
+              "uid": "prom"
+            },
+            "targets": [
+              {
+                "expr": "last_prediction_occupancy",
+                "refId": "A"
+              }
+            ]
+          },
+          {
+            "id": 3,
+            "type": "timeseries",
+            "title": "Prediction latency p95 (seconds)",
+            "gridPos": {
+              "x": 18,
+              "y": 0,
+              "w": 6,
+              "h": 8
+            },
+            "datasource": {
+              "type": "prometheus",
+              "uid": "prom"
+            },
+            "targets": [
+              {
+                "expr": "histogram_quantile(0.95, sum(rate(prediction_seconds_bucket[5m])) by (le))",
+                "refId": "A"
+              }
+            ]
+          }
+        ]
+      }
